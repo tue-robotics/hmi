@@ -68,18 +68,17 @@ class Client:
             name: The name of the Query action, to create an action client for. Waits until the server is available.
             action_client: An existing Query action client, instead of name
         """
-        if (name is None) == (action_client is None):
-            msg = "name or action_client should be set, but not both"
-            raise ValueError(msg)
-
         self._logger = node.get_logger()
-        if action_client is not None:
+        if action_client is not None and name is None:
             self._client = action_client
-        else:
+        elif name is not None and action_client is None:
             self._client = ActionClient(node, Query, name)
             self._logger.info(f"Waiting for {name} server")
             self._client.wait_for_server()
             self._logger.info(f"Connected to {name}")
+        else:
+            msg = "name or action_client should be set, but not both"
+            raise ValueError(msg)
 
         self._feedback = threading.Event()
         self.last_talker_id = ""
@@ -126,7 +125,8 @@ class Client:
             msg = f"Goal did not succeed, it was: {_STATUS_NAMES.get(response.status, response.status)}"
             raise HMITimeoutError(msg)
 
-        return response.result
+        result: Query.Result = response.result
+        return result
 
     def query(self, description: str, grammar: str, target: str, timeout: float = 10) -> HMIResult:
         """Perform a HMI query, returns a HMIResult.

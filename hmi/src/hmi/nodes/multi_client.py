@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from action_msgs.msg import GoalStatus
 from hmi_interfaces.action import Query
@@ -57,7 +57,7 @@ class HMIClient:
     def __repr__(self) -> str:
         return f"HMIClient(name={self.name!r}, done={self.done}, succeeded={self.succeeded})"
 
-    def send_goal(self, goal: Query.Goal, feedback_callback: Callable[[Query.Impl.FeedbackMessage], None]) -> None:
+    def send_goal(self, goal: Query.Goal, feedback_callback: Callable[[Any], None]) -> None:
         """Send the goal to the server, waiting at most 0.1 s for the server."""
         self._node.get_logger().info(f"sending {self.name} the following goal: {goal_to_str(goal)}")
         self._client.wait_for_server(timeout_sec=0.1)
@@ -168,10 +168,7 @@ class MultiClient:
         return result
 
     def _forward_until_done(
-        self,
-        goal_handle: ServerGoalHandle,
-        clients: dict[str, HMIClient],
-        feedback_callback: Callable[[Query.Impl.FeedbackMessage], None],
+        self, goal_handle: ServerGoalHandle, clients: dict[str, HMIClient], feedback_callback: Callable[[Any], None]
     ) -> None:
         """Send the goal to every new server, until one succeeded, all failed, or the goal is preempted."""
         logger = self._node.get_logger()
@@ -235,12 +232,19 @@ class MultiClient:
         )
         return True
 
+    def _action_names_and_types(self) -> list[tuple[str, list[str]]]:
+        # Rolling deprecates the rclpy.action function for the Node method, which Jazzy doesn't have
+        if hasattr(self._node, "get_action_names_and_types"):
+            names_and_types: list[tuple[str, list[str]]] = self._node.get_action_names_and_types()
+            return names_and_types
+        return get_action_names_and_types(self._node)
+
     def find_servers(self) -> list[str]:
         """The names of the Query action servers in the server namespace, except this one."""
         prefix = self._server_namespace + "/"
         return [
             name
-            for name, types in get_action_names_and_types(self._node)
+            for name, types in self._action_names_and_types()
             if QUERY_TYPE in types and name.startswith(prefix) and name != self._action_name
         ]
 
