@@ -1,107 +1,160 @@
-import rospy
-from actionlib import SimpleActionClient, GoalStatus
-from hmi.common import HMIResult, random_sentence, result_from_ros, verify_grammar
-from hmi_msgs.msg import QueryAction, QueryGoal, QueryResult
+"""Client to ask the user a question through the HMI."""
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING, Any
+
+from action_msgs.msg import GoalStatus
+from hmi_interfaces.action import Query
+from rclpy.action import ActionClient
+
+from .common import HMIResult, random_sentence, result_from_ros, verify_grammar
+
+if TYPE_CHECKING:
+    from rclpy.impl.rcutils_logger import RcutilsLogger
+    from rclpy.node import Node
+    from rclpy.task import Future
+
+_STATUS_NAMES = {
+    getattr(GoalStatus, name): name[len("STATUS_") :] for name in dir(GoalStatus) if name.startswith("STATUS_")
+}
 
 
-class TimeoutException(Exception):
-    pass
+class HMITimeoutError(Exception):
+    """The query didn't succeed: it timed out, or the server didn't answer it."""
 
 
 def _truncate(data: str) -> str:
-    return (data[:75] + '..') if len(data) > 75 else data
+    return (data[:75] + "..") if len(data) > 75 else data  # noqa: PLR2004
 
 
-def _print_example(sentence) -> None:
-    rospy.loginfo("Example: \x1b[1;44m'{}'\x1b[0m".format(sentence))
+def _print_example(logger: RcutilsLogger, sentence: str) -> None:
+    logger.info(f"Example: \x1b[1;44m'{sentence}'\x1b[0m")
 
 
-def _print_result(result) -> None:
-    rospy.loginfo("Robot heard \x1b[1;42m'{}'\x1b[0m {}".format(result.sentence, result.semantics))
+def _print_result(logger: RcutilsLogger, result: HMIResult) -> None:
+    logger.info(f"Robot heard \x1b[1;42m'{result.sentence}'\x1b[0m {result.semantics}")
 
 
-def _print_timeout() -> None:
-    rospy.loginfo("Robot did not hear you \x1b[1;43m(timeout)\x1b[0m")
+def _print_timeout(logger: RcutilsLogger) -> None:
+    logger.info("Robot did not hear you \x1b[1;43m(timeout)\x1b[0m")
 
 
-def _print_generic_failure() -> None:
-    rospy.logerr("Robot did not hear you \x1b[1;37;41m(speech failed)\x1b[0m")
+def _print_generic_failure(logger: RcutilsLogger) -> None:
+    logger.error("Robot did not hear you \x1b[1;37;41m(speech failed)\x1b[0m")
+
+
+def _wait_for_future(future: Future, timeout: float) -> bool:
+    """Wait until the future is done, which needs an executor that spins the node in another thread."""
+    if future.done():
+        return True
+    done = threading.Event()
+    future.add_done_callback(lambda _: done.set())
+    return done.wait(timeout) or future.done()
 
 
 class Client:
-    def __init__(self, name: str = None, simple_action_client=None):
-        """
-        Wrap the actionlib interface with the API
-        """
+    """Ask the user questions through a Query action server.
 
-        if not (bool(name) ^ bool(simple_action_client)):
-            raise ValueError('name or simple_action_client should be set, but not both')
+    query blocks until the answer is known, while the node must be spun by an executor in another thread.
+    """
 
-        if simple_action_client:
-            self._client = simple_action_client
+    def __init__(self, node: Node, name: str | None = None, action_client: ActionClient | None = None) -> None:
+        """Wrap the Query action interface with the API.
+
+        Args:
+            node: The node of the action client
+            name: The name of the Query action, to create an action client for. Waits until the server is available.
+            action_client: An existing Query action client, instead of name
+        """
+        if (name is None) == (action_client is None):
+            msg = "name or action_client should be set, but not both"
+            raise ValueError(msg)
+
+        self._logger = node.get_logger()
+        if action_client is not None:
+            self._client = action_client
         else:
-            self._client = SimpleActionClient(name, QueryAction)
-            rospy.loginfo('Waiting for %s server', name)
+            self._client = ActionClient(node, Query, name)
+            self._logger.info(f"Waiting for {name} server")
             self._client.wait_for_server()
-            rospy.loginfo("Connected to %s", name)
+            self._logger.info(f"Connected to {name}")
 
-        self._feedback = False
+        self._feedback = threading.Event()
         self.last_talker_id = ""
 
-    def _feedback_callback(self, feedback) -> None:
-        rospy.loginfo("Received feedback")
-        self._feedback = True
+    def _feedback_callback(self, _feedback: Any) -> None:  # noqa: ANN401
+        self._logger.info("Received feedback")
+        self._feedback.set()
 
-    def _wait_for_result_and_get(self, timeout=None) -> QueryResult:
-        execute_timeout = rospy.Duration(timeout) if timeout else rospy.Duration(10)
-        preempt_timeout = rospy.Duration(1)
+    def _wait_for_result_and_get(self, goal_future: Future, timeout: float) -> Query.Result:
+        execute_timeout = timeout or 10.0
+        preempt_timeout = 1.0
 
-        while not self._client.wait_for_result(execute_timeout):
-            if not self._feedback:
+        if not _wait_for_future(goal_future, execute_timeout):
+            _print_timeout(self._logger)
+            msg = "Goal was not accepted within the time limit"
+            raise HMITimeoutError(msg)
+        goal_handle = goal_future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            _print_generic_failure(self._logger)
+            msg = "Goal was rejected"
+            raise HMITimeoutError(msg)
+
+        result_future = goal_handle.get_result_async()
+        while not _wait_for_future(result_future, execute_timeout):
+            if not self._feedback.is_set():
                 # preempt action
-                rospy.logdebug("Canceling goal")
-                self._client.cancel_goal()
-                if self._client.wait_for_result(preempt_timeout):
-                    rospy.loginfo("Preempt finished within specified preempt_timeout [%.2f]", preempt_timeout.to_sec());
+                self._logger.debug("Canceling goal")
+                goal_handle.cancel_goal_async()
+                if _wait_for_future(result_future, preempt_timeout):
+                    self._logger.info(f"Preempt finished within specified preempt_timeout [{preempt_timeout:.2f}]")
                 else:
-                    rospy.logwarn("Preempt didn't finish specified preempt_timeout [%.2f]", preempt_timeout.to_sec());
+                    self._logger.warning(f"Preempt didn't finish specified preempt_timeout [{preempt_timeout:.2f}]")
                 break
-            else:
-                self._feedback = False
-                rospy.loginfo("I received feedback, let's wait another %.2f seconds" % execute_timeout.to_sec())
+            self._feedback.clear()
+            self._logger.info(f"I received feedback, let's wait another {execute_timeout:.2f} seconds")
 
-        state = self._client.get_state()
-        if state != GoalStatus.SUCCEEDED:
-            if state == GoalStatus.PREEMPTED:
-                # Timeout
-                _print_timeout()
-                raise TimeoutException("Goal did not succeed within the time limit")
-            else:
-                _print_generic_failure()
-                raise TimeoutException("Goal did not succeed, it was: %s" % GoalStatus.to_string(state))
+        response = result_future.result() if result_future.done() else None
+        if response is None or response.status == GoalStatus.STATUS_CANCELED:
+            _print_timeout(self._logger)
+            msg = "Goal did not succeed within the time limit"
+            raise HMITimeoutError(msg)
+        if response.status != GoalStatus.STATUS_SUCCEEDED:
+            _print_generic_failure(self._logger)
+            msg = f"Goal did not succeed, it was: {_STATUS_NAMES.get(response.status, response.status)}"
+            raise HMITimeoutError(msg)
 
-        return self._client.get_result()
-
-    def _send_query(self, description, grammar, target):
-        goal = QueryGoal(description=description, grammar=grammar, target=target)
-        self._client.send_goal(goal, feedback_cb=self._feedback_callback)
+        return response.result
 
     def query(self, description: str, grammar: str, target: str, timeout: float = 10) -> HMIResult:
+        """Perform a HMI query, returns a HMIResult.
+
+        Args:
+            description: The question, for visualization
+            grammar: The grammar of the answer, see grammar_parser
+            target: The rule of the grammar to answer with
+            timeout: Time [s] to wait for the answer, extended for every feedback message during it; 0 means 10 s
+
+        Raises:
+            grammar_parser.cfgparser.GrammarError: The grammar is invalid
+            HMITimeoutError: The query timed out or didn't succeed
         """
-        Perform a HMI query, returns a HMIResult
-        """
-        rospy.loginfo('Question: %s, grammar: %s', description, _truncate(grammar))
+        self._logger.info(f"Question: {description}, grammar: {_truncate(grammar)}")
 
         # Verify the incoming grammar
         verify_grammar(grammar, target)
 
-        _print_example(random_sentence(grammar, target))
+        _print_example(self._logger, random_sentence(grammar, target))
 
-        self._send_query(description, grammar, target)
-        answer = self._wait_for_result_and_get(timeout=timeout)
+        self._feedback.clear()
+        goal = Query.Goal(description=description, grammar=grammar, target=target)
+        goal_future = self._client.send_goal_async(goal, feedback_callback=self._feedback_callback)
+        answer = self._wait_for_result_and_get(goal_future, timeout=timeout)
 
         self.last_talker_id = answer.talker_id  # Keep track of the last talker_id
 
         result = result_from_ros(answer)
-        _print_result(result)
+        _print_result(self._logger, result)
         return result
