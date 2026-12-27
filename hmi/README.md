@@ -4,7 +4,7 @@
 
 The HMI allows a robot to ask questions and get answers back, simple as that.
 
-Coming from the ROS 1 version? See [MIGRATION.md](../MIGRATION.md).
+Coming from the ROS 1 version? See [MIGRATION.md](https://github.com/tue-robotics/hmi/blob/master/MIGRATION.md).
 
 Questions are posed in the form of a context-free grammar,
 to be used by the [grammar_parser](https://github.com/tue-robotics/grammar_parser/), and a target in that grammar.
