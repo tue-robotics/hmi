@@ -125,10 +125,9 @@ class QRCodeDecode(AbstractHMIServer):
         self.reset_server()
 
         rospy.loginfo(f"QR code data: {qr_code_data}")
-        sentence = qr_code_data.lower()
-        semantics = parse_sentence(sentence, grammar, target)
+        semantics = parse_sentence(qr_code_data.lower(), grammar, target)
         rospy.loginfo(f"Parsed semantics: {semantics}")
-        result = HMIResult(sentence, semantics)
+        result = HMIResult(qr_code_data, semantics)
 
         return result
 
