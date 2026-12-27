@@ -7,9 +7,11 @@
   <version>0.1.0</version>
   <description>Human Machine Interface interfaces for TU/e robots</description>
 
-  <maintainer email="rayman747@hotmail.com">Ramon Wijnands</maintainer>
+  <maintainer email="MatthijsBurgh@outlook.com">Matthijs van der Burgh</maintainer>
 
   <license>BSD</license>
+
+  <author email="rayman747@hotmail.com">Ramon Wijnands</author>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
